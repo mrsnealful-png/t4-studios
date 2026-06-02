@@ -1,0 +1,221 @@
+version: "3.9"
+
+# T4 Studios — Docker Compose
+# Hetzner: 87.99.131.39
+#
+# SAFETY: T4Soundz ports 1935 + 8080 are NEVER defined here.
+#         T4Soundz runs in its own stack — do not add it here.
+#
+# Services:
+#   t4studios-api  — Node.js/Express backend  → port 3000
+#   postgres       — Primary database          → port 5432
+#   redis          — Cache + WebSocket state   → port 6379
+#   n8n            — Workflow automation       → port 5678  (existing)
+#   nginx          — Reverse proxy             → port 80/443
+
+networks:
+  t4-internal:
+    driver: bridge
+  # Attach to external T4Soundz network for monitoring only (read-only access)
+  t4soundz-external:
+    external: true
+    name: t4soundz_default
+
+volumes:
+  postgres-data:
+    driver: local
+  redis-data:
+    driver: local
+  n8n-data:
+    driver: local
+  nginx-certs:
+    driver: local
+
+services:
+
+  # ─────────────────────────────────────────
+  # POSTGRES — Primary Database
+  # ─────────────────────────────────────────
+  postgres:
+    image: postgres:16-alpine
+    container_name: t4studios-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-t4studios}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-t4studios}
+      PGDATA: /var/lib/postgresql/data/pgdata
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+      - ./config/postgres-init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    ports:
+      - "127.0.0.1:5432:5432"   # localhost only — never expose to internet
+    networks:
+      - t4-internal
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-t4studios} -d ${POSTGRES_DB:-t4studios}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 30s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ─────────────────────────────────────────
+  # REDIS — Cache + WebSocket State
+  # ─────────────────────────────────────────
+  redis:
+    image: redis:7-alpine
+    container_name: t4studios-redis
+    restart: unless-stopped
+    command: redis-server /usr/local/etc/redis/redis.conf
+    volumes:
+      - redis-data:/data
+      - ./config/redis.conf:/usr/local/etc/redis/redis.conf:ro
+    ports:
+      - "127.0.0.1:6379:6379"   # localhost only
+    networks:
+      - t4-internal
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ─────────────────────────────────────────
+  # T4 STUDIOS API — Node.js/Express Backend
+  # ─────────────────────────────────────────
+  t4studios-api:
+    build:
+      context: ..
+      dockerfile: infrastructure/docker/api.Dockerfile
+    container_name: t4studios-api
+    restart: unless-stopped
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      PORT: 3000
+      DATABASE_URL: postgresql://${POSTGRES_USER:-t4studios}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-t4studios}
+      REDIS_URL: redis://redis:6379
+      # Secrets injected from .env — never hardcoded
+      JWT_SECRET: ${JWT_SECRET}
+      BLOTATO_API_KEY: ${BLOTATO_API_KEY}
+      AIRTABLE_TOKEN: ${AIRTABLE_TOKEN}
+      YOUTUBE_API_KEY: ${YOUTUBE_API_KEY}
+    ports:
+      - "127.0.0.1:3000:3000"   # nginx proxies this — not direct internet
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - t4-internal
+    healthcheck:
+      test: ["CMD-SHELL", "curl -sf http://localhost:3000/health || exit 1"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # ─────────────────────────────────────────
+  # AI PIPELINE — Analysis Engine
+  # ─────────────────────────────────────────
+  ai-pipeline:
+    build:
+      context: ..
+      dockerfile: infrastructure/docker/ai-pipeline.Dockerfile
+    container_name: t4studios-ai-pipeline
+    restart: unless-stopped
+    environment:
+      NODE_ENV: ${NODE_ENV:-production}
+      DATABASE_URL: postgresql://${POSTGRES_USER:-t4studios}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-t4studios}
+      REDIS_URL: redis://redis:6379
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY}
+      YOUTUBE_API_KEY: ${YOUTUBE_API_KEY}
+      NEWS_API_KEY: ${NEWS_API_KEY}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    networks:
+      - t4-internal
+    # No external port — accessed internally only
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  # ─────────────────────────────────────────
+  # N8N — Workflow Automation (existing)
+  # ─────────────────────────────────────────
+  n8n:
+    image: n8nio/n8n:latest
+    container_name: n8n
+    restart: unless-stopped
+    environment:
+      N8N_BASIC_AUTH_ACTIVE: "true"
+      N8N_BASIC_AUTH_USER: ${N8N_USER:-admin}
+      N8N_BASIC_AUTH_PASSWORD: ${N8N_PASSWORD}
+      N8N_HOST: ${N8N_HOST:-87.99.131.39}
+      N8N_PORT: 5678
+      N8N_PROTOCOL: http
+      WEBHOOK_URL: http://${N8N_HOST:-87.99.131.39}:5678/
+      GENERIC_TIMEZONE: America/Los_Angeles
+      DB_TYPE: postgresdb
+      DB_POSTGRESDB_HOST: postgres
+      DB_POSTGRESDB_PORT: 5432
+      DB_POSTGRESDB_DATABASE: n8n
+      DB_POSTGRESDB_USER: ${POSTGRES_USER:-t4studios}
+      DB_POSTGRESDB_PASSWORD: ${POSTGRES_PASSWORD}
+    volumes:
+      - n8n-data:/home/node/.n8n
+    ports:
+      - "5678:5678"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - t4-internal
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+  # ─────────────────────────────────────────
+  # NGINX — Reverse Proxy
+  # ─────────────────────────────────────────
+  nginx:
+    image: nginx:alpine
+    container_name: t4studios-nginx
+    restart: unless-stopped
+    volumes:
+      - ./config/nginx.conf:/etc/nginx/nginx.conf:ro
+      - nginx-certs:/etc/nginx/certs
+    ports:
+      - "80:80"
+      - "443:443"
+    depends_on:
+      - t4studios-api
+    networks:
+      - t4-internal
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

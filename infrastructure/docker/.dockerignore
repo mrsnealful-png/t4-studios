@@ -1,0 +1,60 @@
+# T4 Studios — Docker ignore
+# Never bake secrets or dev artifacts into images
+
+# Secrets — NEVER in image
+.env
+.env.*
+*.pem
+*.key
+*.cert
+secrets/
+
+# Dev artifacts
+node_modules
+npm-debug.log*
+yarn-debug.log*
+yarn-error.log*
+.npm
+
+# Build outputs (rebuilt inside container)
+dist/
+build/
+out/
+*.tsbuildinfo
+
+# Git
+.git
+.gitignore
+.gitattributes
+
+# CI/CD
+.github/
+.gitlab-ci.yml
+
+# Infrastructure (not needed in app container)
+infrastructure/
+docker/
+
+# Docs
+*.md
+LICENSE
+
+# OS artifacts
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+
+# Test files
+**/*.test.js
+**/*.spec.js
+__tests__/
+coverage/
+
+# Logs
+logs/
+*.log
+
+# Temp
+tmp/
+temp/

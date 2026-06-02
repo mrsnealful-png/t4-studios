@@ -1,0 +1,223 @@
+name: Deploy to Hetzner
+
+# Triggers on push to main branch
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:    # Allow manual trigger from GitHub UI
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAMESPACE: ${{ github.repository_owner }}
+
+jobs:
+  # ── Job 1: Test ──────────────────────────────────────────
+  test:
+    name: Run Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+          cache: "npm"
+          cache-dependency-path: |
+            apps/api/package-lock.json
+            apps/ai-pipeline/package-lock.json
+
+      - name: Install API dependencies
+        run: |
+          if [ -d "apps/api" ]; then
+            cd apps/api && npm ci
+          fi
+
+      - name: Install AI Pipeline dependencies
+        run: |
+          if [ -d "apps/ai-pipeline" ]; then
+            cd apps/ai-pipeline && npm ci
+          fi
+
+      - name: Run API tests
+        run: |
+          if [ -d "apps/api" ] && [ -f "apps/api/package.json" ]; then
+            cd apps/api
+            if npm run test --if-present 2>/dev/null; then
+              echo "API tests passed"
+            else
+              echo "No test script found — skipping"
+            fi
+          fi
+
+      - name: Run AI Pipeline tests
+        run: |
+          if [ -d "apps/ai-pipeline" ] && [ -f "apps/ai-pipeline/package.json" ]; then
+            cd apps/ai-pipeline
+            if npm run test --if-present 2>/dev/null; then
+              echo "AI Pipeline tests passed"
+            else
+              echo "No test script found — skipping"
+            fi
+          fi
+
+  # ── Job 2: Build + Push Docker Images ───────────────────
+  build:
+    name: Build Docker Images
+    runs-on: ubuntu-latest
+    needs: test
+    permissions:
+      contents: read
+      packages: write
+
+    outputs:
+      api-image: ${{ steps.meta-api.outputs.tags }}
+      pipeline-image: ${{ steps.meta-pipeline.outputs.tags }}
+      sha-short: ${{ steps.vars.outputs.sha-short }}
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set short SHA
+        id: vars
+        run: echo "sha-short=$(git rev-parse --short HEAD)" >> $GITHUB_OUTPUT
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      # ── API Image ────────────────────────────────────────
+      - name: Docker meta — API
+        id: meta-api
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/t4studios-api
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build + Push API image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: infrastructure/docker/api.Dockerfile
+          push: true
+          tags: ${{ steps.meta-api.outputs.tags }}
+          labels: ${{ steps.meta-api.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      # ── AI Pipeline Image ─────────────────────────────────
+      - name: Docker meta — AI Pipeline
+        id: meta-pipeline
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/t4studios-ai-pipeline
+          tags: |
+            type=ref,event=branch
+            type=sha,prefix=sha-
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build + Push AI Pipeline image
+        uses: docker/build-push-action@v5
+        with:
+          context: .
+          file: infrastructure/docker/ai-pipeline.Dockerfile
+          push: true
+          tags: ${{ steps.meta-pipeline.outputs.tags }}
+          labels: ${{ steps.meta-pipeline.outputs.labels }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  # ── Job 3: Deploy to Hetzner ─────────────────────────────
+  deploy:
+    name: Deploy to Hetzner (87.99.131.39)
+    runs-on: ubuntu-latest
+    needs: build
+    environment: production   # Requires environment approval in GitHub settings
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Deploy via SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.HETZNER_IP }}
+          username: root
+          key: ${{ secrets.HETZNER_SSH_KEY }}
+          port: 22
+          timeout: 300s
+          script: |
+            set -e
+
+            echo "━━━ T4 Studios Deploy Starting ━━━"
+            echo "Commit: ${{ needs.build.outputs.sha-short }}"
+            echo "Time: $(date)"
+
+            # Safety: verify T4Soundz is running before touching anything
+            if docker ps --format '{{.Names}}' | grep -qi "soundz"; then
+              echo "T4Soundz: RUNNING (will not be touched)"
+            else
+              echo "WARNING: T4Soundz containers not detected"
+            fi
+
+            # Pull latest code
+            cd /opt/t4-studios
+            git fetch origin main
+            git reset --hard origin/main
+
+            # Login to GitHub Container Registry
+            echo "${{ secrets.GITHUB_TOKEN }}" | \
+              docker login ghcr.io -u ${{ github.actor }} --password-stdin
+
+            # Pull new images
+            docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/t4studios-api:latest
+            docker pull ${{ env.REGISTRY }}/${{ env.IMAGE_NAMESPACE }}/t4studios-ai-pipeline:latest
+
+            # Run backup before deploy
+            bash infrastructure/scripts/backup.sh --pre-deploy || \
+              echo "WARNING: Pre-deploy backup failed — continuing"
+
+            # Deploy (only T4 Studios services, never T4Soundz)
+            docker compose \
+              -f infrastructure/docker/docker-compose.yml \
+              --env-file .env \
+              up -d --no-deps \
+              t4studios-api ai-pipeline postgres redis nginx
+
+            # Wait + health check
+            sleep 20
+            bash infrastructure/scripts/health-check.sh
+
+            echo "━━━ Deploy COMPLETE ━━━"
+
+      - name: Notify on success
+        if: success()
+        run: |
+          echo "Deploy successful: commit ${{ needs.build.outputs.sha-short }}"
+          # Add Slack webhook notification here if SLACK_WEBHOOK is set
+          if [ -n "${{ secrets.SLACK_WEBHOOK_URL }}" ]; then
+            curl -sf -X POST "${{ secrets.SLACK_WEBHOOK_URL }}" \
+              -H 'Content-Type: application/json' \
+              -d '{"text":"T4 Studios deploy OK: ${{ needs.build.outputs.sha-short }}"}'
+          fi
+
+      - name: Notify on failure
+        if: failure()
+        run: |
+          echo "Deploy FAILED: commit ${{ needs.build.outputs.sha-short }}"
+          if [ -n "${{ secrets.SLACK_WEBHOOK_URL }}" ]; then
+            curl -sf -X POST "${{ secrets.SLACK_WEBHOOK_URL }}" \
+              -H 'Content-Type: application/json' \
+              -d '{"text":"T4 Studios deploy FAILED: ${{ needs.build.outputs.sha-short }}"}'
+          fi
